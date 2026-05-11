@@ -1,3 +1,8 @@
+---
+name: zig-best-practices
+description: Zig best practices for writing safe, performant, idiomatic Zig code. Targeted at Zig 0.16.0+ (std.Io era).
+---
+
 # Zig Best Practices
 
 Zig best practices for writing safe, performant, idiomatic Zig code. Targeted at **Zig 0.16.0+**

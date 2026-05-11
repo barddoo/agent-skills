@@ -5,19 +5,17 @@ description: Zig best practices for writing safe, performant, idiomatic Zig code
 
 # Zig Best Practices
 
-Zig best practices for writing safe, performant, idiomatic Zig code. Targeted at **Zig 0.16.0+**
-(std.Io era).
+Safe, performant, idiomatic Zig. Target: **Zig 0.16.0+** (std.Io era).
 
 ## Local Documentation First
 
-Run `zig env` to discover installation paths — never hardcode them. Key fields: `.lib_dir`,
-`.std_dir`, `.version`.
+Run `zig env` to find install paths — no hardcoding. Key fields: `.lib_dir`, `.std_dir`, `.version`.
 
 - **Language Reference**: `<lib_dir>/../doc/langref.html`
 - **Std Library Source**: read files under `.std_dir` for API verification
 - **Std Library Docs**: run `zig std` to start a local HTTP server
 
-Always check local docs before web search.
+Check local docs before web search.
 
 ## Code Style
 
@@ -54,8 +52,7 @@ Always check local docs before web search.
 
 ## Entry Point: Juicy Main
 
-Use `std.process.Init` as the preferred `main` parameter. Provides I/O, allocators, env vars, and
-args.
+Use `std.process.Init` as preferred `main` param. Gives I/O, allocators, env vars, args.
 
 ```zig
 const std = @import("std");
@@ -96,34 +93,142 @@ while (args.next()) |arg| {
 const args_slice = try init.args.toSlice(arena.allocator());
 ```
 
-Functions that need environment variables should accept `*const std.process.Environ.Map` or
-`std.process.Environ` as a parameter.
+Functions needing env vars accept `*const std.process.Environ.Map` or `std.process.Environ` as
+param.
 
 ## Memory Management
 
 ### Allocator Discipline
 
-- Use `ArenaAllocator` for scoped allocations (thread-safe and lock-free)
+- Use `ArenaAllocator` for scoped allocs (thread-safe, lock-free)
 - Always defer cleanup: `defer arena.deinit()`
-- Pass allocator explicitly; never use global allocator in production
-- Use `std.heap.GeneralPurposeAllocator` for development/debugging (detects leaks)
-- Use `std.heap.FixedBufferAllocator` for embedded/no-alloc scenarios
-- Use `std.heap.StackFallbackAllocator` for hot paths with stack fallback
+- Pass allocator explicitly; no global allocator in production
+- Use `std.heap.DebugAllocator` for dev/debug (detects leaks, double-frees, mismatches)
+- Use `std.heap.FixedBufferAllocator` for embedded/fixed-budget
+- `deinit()` on `DebugAllocator` returns `std.heap.Check` (`.ok` or `.leak`) — check it
 
 ```zig
-var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-defer _ = gpa.deinit();
-const allocator = gpa.allocator();
+var da = std.heap.DebugAllocator(.{}){};
+defer _ = da.deinit();
+const allocator = da.allocator();
 
 var arena = std.heap.ArenaAllocator.init(allocator);
 defer arena.deinit();
 const arena_alloc = arena.allocator();
 ```
 
+### Choosing an Allocator
+
+Decision flow:
+
+1. **Library?** — accept `Allocator` as param; let caller decide.
+2. **Linking libc?** — use `std.heap.c_allocator` as main allocator.
+3. **Max bytes known at comptime?** — use `std.heap.FixedBufferAllocator`.
+4. **CLI app, run start-to-end, free everything at end?** — use `ArenaAllocator` over
+   `page_allocator`; no manual frees needed:
+
+```zig
+pub fn main() !void {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const ptr = try allocator.create(i32);
+    std.debug.print("ptr={*}\n", .{ptr});
+}
+```
+
+5. **Cyclical pattern (game loop, web request handler)?** — use `ArenaAllocator`; call
+   `reset(.retain_capacity)` at cycle end to reuse memory without re-allocating. If upper bound
+   known, use `FixedBufferAllocator` instead.
+6. **WebAssembly target?** — use `std.heap.wasm_allocator` (alias for
+   `WasmAllocator`/`BrkAllocator`, single-threaded only).
+7. **Linux embedded, exclusive `brk` access, no libc?** — use `std.heap.brk_allocator`.
+8. **Testing OOM handling?** — use `std.testing.FailingAllocator`.
+9. **Writing a test?** — use `std.testing.allocator`.
+10. **General purpose (none of above)?**
+    - **Debug mode**: `std.heap.DebugAllocator(.{})` — detects leaks, double-frees, use-after-free
+    - **ReleaseFast mode**: `std.heap.smp_allocator` — lock-free per-thread freelists, scales to CPU
+      count
+
+### ArenaAllocator Reset Modes
+
+Use `reset()` over `deinit()` + `init()` in cyclical workloads — cheaper, can preheat buffer:
+
+```zig
+// Free all memory, release pages to child allocator
+_ = arena.reset(.free_all);
+
+// Keep pages allocated for next cycle (preheating — avoids re-alloc on next burst)
+_ = arena.reset(.retain_capacity);
+
+// Keep pages up to a limit, release excess
+_ = arena.reset(.{ .retain_with_limit = 64 * 1024 });
+```
+
+`retain_capacity` ideal for request handlers or game frames with stable working sets. Arena uses
+1.5× exponential growth; steady-state workloads settle to one or two chunks, reset becomes O(1).
+
+`deinit()` and `reset()` single-threaded; alloc/free/resize fully thread-safe via CAS.
+
+### FixedBufferAllocator Thread Safety
+
+`FixedBufferAllocator` has two separate allocator vtables — choose one at init, never mix:
+
+```zig
+var fba = std.heap.FixedBufferAllocator.init(&buf);
+
+const allocator = fba.allocator();             // non-thread-safe, no atomics
+const ts_allocator = fba.threadSafeAllocator(); // CAS-based, safe for concurrent use
+```
+
+Only most-recent allocation can be resized or freed. All other `free()` calls are no-ops.
+
+### BufferFirstAllocator
+
+Hybrid: allocates from fixed buffer first; falls back to child allocator when exhausted. Routes
+resize/free to whichever allocator owns pointer.
+
+```zig
+var buf: [4096]u8 = undefined;
+var bfa = std.heap.BufferFirstAllocator.init(&buf, std.heap.page_allocator);
+const allocator = bfa.allocator();
+```
+
+Use when most allocs fit in stack/buffer but occasional large ones need heap.
+
+### DebugAllocator Config
+
+`DebugAllocator` takes comptime `Config` struct. Key fields:
+
+| Field                 | Default            | Effect                                                                          |
+| --------------------- | ------------------ | ------------------------------------------------------------------------------- |
+| `stack_trace_frames`  | 6 (Debug), 0       | Stack frames captured per alloc/free                                            |
+| `safety`              | true               | Track requested sizes/alignments, detect mismatches                             |
+| `thread_safe`         | `!single_threaded` | Per-allocator mutex                                                             |
+| `never_unmap`         | false              | Keep freed pages mapped; converts panics to log msgs                            |
+| `retain_metadata`     | false              | Keep freed metadata for extended double-free detection (requires `never_unmap`) |
+| `verbose_log`         | false              | Log every alloc/free/resize                                                     |
+| `enable_memory_limit` | false              | Add `total_requested_bytes` field and enforce limit                             |
+
+```zig
+// Verbose debugging with memory limit
+var da = std.heap.DebugAllocator(.{
+    .verbose_log = true,
+    .enable_memory_limit = true,
+    .retain_metadata = true,
+    .never_unmap = true,
+}){};
+defer _ = da.deinit();
+```
+
+Small allocs (< `largest_bucket_object_size`) bucketed by power-of-2 size class; large allocs go to
+backing allocator. Resize cannot cross size-class boundaries.
+
 ### ArrayList Patterns
 
 - Use `.initCapacity(allocator, n)` to create
-- Allocator is first argument to all methods: `append(allocator, item)`, `deinit(allocator)`
+- Allocator is first arg to all methods: `append(allocator, item)`, `deinit(allocator)`
 - Use `ArrayListUnmanaged` when embedding in structs to avoid extra pointer indirection
 - Call `ensureTotalCapacity(allocator, n)` before bulk insertions
 - Use `toOwnedSlice(allocator)` to transfer ownership
@@ -142,10 +247,58 @@ defer gpa.free(owned);
 
 ### MemoryPool
 
-- `initCapacity(allocator, n)` returns the pool
-- `create`/`destroy` require allocator parameter
-- Unmanaged variants: `MemoryPoolUnmanaged`, `MemoryPoolAlignedUnmanaged`,
-  `MemoryPoolExtraUnmanaged`
+Single-type object pool backed by `ArenaAllocator`. Reuses freed objects via intrusive free list
+(LIFO). Faster than general allocators for homogeneous allocation bursts.
+
+- `MemoryPool(Item)` — natural alignment
+- `memory_pool.Aligned(Item, alignment)` — custom alignment
+- `memory_pool.Extra(Item, .{ .growable = false })` — fixed capacity, fails instead of growing
+- `initCapacity(allocator, n)` — preallocate n slots
+- `create(pool, allocator)` / `destroy(pool, ptr)` — allocator required every call
+- `reset(pool, allocator, mode)` — batch-free with `ArenaAllocator.ResetMode`
+
+```zig
+var pool = try std.heap.MemoryPool(Node).initCapacity(gpa, 64);
+defer pool.deinit(gpa);
+
+const node = try pool.create(gpa);
+node.* = .{ .value = 42 };
+pool.destroy(node);
+```
+
+Caveats:
+
+- `item_size = @max(@sizeOf(FreeListNode), @sizeOf(Item))` — tiny items have hidden overhead
+- `create()` returns undefined memory — always initialize before use
+- Not thread-safe
+- Freed items reused LIFO; not cache-friendly if items large and access pattern random
+
+### Page Size
+
+`std.heap.page_size_min` and `std.heap.page_size_max` are comptime constants. Override via
+`std.options` for exotic platforms:
+
+```zig
+// root file or build.zig
+pub const std_options = std.Options{
+    .page_size_min = 65536,
+    .page_size_max = 65536,
+};
+```
+
+Use `std.heap.pageSize()` for runtime value (cached after first query).
+
+### c_allocator Alignment Behavior
+
+`std.heap.c_allocator` handles alignment in three strategies:
+
+- **≤ `max_align_t`**: plain `malloc` (alignment guaranteed by C ABI)
+- **> `max_align_t` + `posix_memalign` available**: uses `posix_memalign`
+- **> `max_align_t`, no `posix_memalign`**: manual over-allocation with stored unaligned pointer
+  header
+
+`remap()` (moving realloc) only works for plain `malloc` path; over-aligned allocs return `null`
+from `remap`.
 
 ### Memory Locking
 
@@ -183,7 +336,7 @@ pub fn doThing(allocator: std.Allocator) !*Thing {
 - Use inferred error sets (`!T`) for public APIs; explicit error sets for stable interfaces
 - Never use `anyerror` except at FFI boundaries
 - Error sets cannot be reified; declare explicitly with `error{ ... }`
-- Use `catch unreachable` only when error is provably impossible
+- Use `catch unreachable` only when error provably impossible
 - Use `catch |err| switch(err)` for exhaustive handling
 
 ### Error Names
@@ -198,8 +351,8 @@ pub fn doThing(allocator: std.Allocator) !*Thing {
 
 ## std.Io: Unified I/O
 
-`std.Io` is the interface-based I/O system. Thread `std.Io` through your app — any function doing
-I/O, sleep, random, or time needs an `io` parameter.
+`std.Io` is interface-based I/O system. Thread `std.Io` through app — any function doing I/O, sleep,
+random, or time needs `io` param.
 
 ### stdout / stderr
 
@@ -292,16 +445,16 @@ Use `Io.Mutex`, `Io.Condition`, `Io.Event` for synchronization.
 
 ### Slices vs Arrays
 
-- Use `[]const T` for read-only slice parameters
-- Use `[]T` for mutable slice parameters
-- Use `*[N]T` when array length is fixed and known at compile time
-- Prefer slices over pointers for function parameters
+- Use `[]const T` for read-only slice params
+- Use `[]T` for mutable slice params
+- Use `*[N]T` when array length fixed and known at compile time
+- Prefer slices over pointers for function params
 
 ### Optionals vs Errors
 
-- Use `?T` when absence is expected/normal (key not found, EOF)
+- Use `?T` when absence expected/normal (key not found, EOF)
 - Use `!T` when operation can fail with recoverable error
-- Never use `.?` (unwrap with panic) in production code; use `orelse` or `if/else`
+- Never use `.?` (unwrap with panic) in production; use `orelse` or `if/else`
 
 ```zig
 const val = map.get("key") orelse return Error.NotFound;
@@ -312,7 +465,7 @@ if (val) |v| {
 
 ### HashMap
 
-Use `.empty` decl literal for initialization. Unmanaged style is preferred:
+Use `.empty` decl literal for initialization. Unmanaged style preferred:
 
 ```zig
 var map = std.StringHashMap(u32).empty;
@@ -403,7 +556,7 @@ const MyUnion = @Union(
 
 ### Packed Type Rules
 
-- No pointers allowed in `packed struct` or `packed union`
+- No pointers in `packed struct` or `packed union`
 - All fields of `packed union` must have same `@bitSizeOf` as backing integer
 - Use explicit backing integers: `packed union(u16) { ... }`
 - Enum/packed types with implicit backing types forbidden in `extern` contexts
@@ -424,10 +577,50 @@ const Split16 = packed union(u16) {
 
 ## Performance
 
+### Push Ifs Up and Fors Down
+
+- **Push ifs up**: move conditional checks and error guards early — before allocs, before loops,
+  before expensive computation. Fail fast.
+- **Push fors down**: narrow loop scope to only code needing repetition. Don't wrap broad logic in
+  `for`/`while` when only small part needs iteration.
+
+```zig
+// Bad — if buried deep, runs every iteration
+for (items) |item| {
+    if (item.kind == .skip) continue;
+    const result = try expensiveComputation(item);
+    // ...
+}
+
+// Good — push if up, filter before loop
+for (items) |item| {
+    if (item.kind == .skip) continue;
+    // rest of loop body
+}
+
+// Bad — for wrapping too much
+if (condition) {
+    for (items) |item| {
+        try processA(item);
+        try processB(item);
+    }
+}
+
+// Good — push for down, only iterate what needs it
+if (condition) {
+    for (items) |item| {
+        try processA(item);
+    }
+}
+for (items) |item| {
+    try processB(item);
+}
+```
+
 ### Hot Path Optimization
 
-- Use arena for request-scoped allocations
-- Avoid allocations in loops; pre-allocate with `ensureTotalCapacity()`
+- Use arena for request-scoped allocs
+- Avoid allocs in loops; pre-allocate with `ensureTotalCapacity()`
 - Use `@branchHint(.cold)` on error paths to help branch predictor
 - Use `@branchHint(.unlikely)` for rare conditions
 
@@ -599,7 +792,7 @@ const val = std.enums.fromInt(EnumType, value); // returns ?EnumType
 ### Test Structure
 
 - Use `test` blocks colocated with implementation
-- Use `std.testing.allocator` for test allocations (detects leaks)
+- Use `std.testing.allocator` for test allocs (detects leaks)
 - Use `try` in tests to fail fast on errors
 - Use `std.testing.expect()` and `std.testing.expectEqual()` for assertions
 
@@ -610,9 +803,9 @@ test "basic arithmetic" {
 }
 
 test "no leaks" {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer std.testing.expect(gpa.deinit() == .ok) catch @panic("leak");
-    const allocator = gpa.allocator();
+    var da = std.heap.DebugAllocator(.{}){};
+    defer std.testing.expect(da.deinit() == .ok) catch @panic("leak");
+    const allocator = da.allocator();
 
     const ptr = try allocator.create(u32);
     defer allocator.destroy(ptr);
@@ -633,7 +826,7 @@ test "no leaks" {
 ## Documentation
 
 - Document all public API with `///` comments
-- Clearly state parameters, returns, and errors
+- State params, returns, errors clearly
 - Include usage examples for complex APIs
 - Document error conditions and edge cases
 
@@ -661,7 +854,7 @@ pub fn parseRecord(allocator: std.Allocator, input: []const u8) !FoldedRecord {
 
 - Keep safety checks enabled in Debug/ReleaseSafe builds
 - Use `@setRuntimeSafety(false)` only in proven hot paths after benchmarking
-- Never disable safety globally; do it per-function with justification
+- Never disable safety globally; do per-function with justification
 - Use `std.debug.assert()` for developer invariants (stripped in ReleaseFast)
 
 ### Undefined Behavior Prevention
@@ -671,8 +864,8 @@ pub fn parseRecord(allocator: std.Allocator, input: []const u8) !FoldedRecord {
 - Use `@addWithOverflow()`, `@mulWithOverflow()` when overflow possible
 - Use `std.math.maxInt(T)` / `std.math.minInt(T)` for bounds checks
 - Never return pointers to local variables (compile error)
-- Vectors and arrays do not support in-memory coercion — cast element-wise
-- Explicitly-aligned pointer types are distinct from naturally-aligned ones
+- Vectors and arrays don't support in-memory coercion — cast element-wise
+- Explicitly-aligned pointer types distinct from naturally-aligned ones
 
 ## Common Error Messages
 
@@ -712,10 +905,13 @@ pub fn parseRecord(allocator: std.Allocator, input: []const u8) !FoldedRecord {
 | `error.SharingViolation`             | `error.FileBusy`                                         |
 | `error.EnvironmentVariableNotFound`  | `error.EnvironmentVariableMissing`                       |
 | `std.Thread.Pool`                    | `std.Io.Group` + `Io.async`                              |
+| `std.heap.GeneralPurposeAllocator`   | `std.heap.DebugAllocator` (same config pattern)          |
 | `std.heap.ThreadSafe`                | `std.heap.ArenaAllocator` (now thread-safe)              |
 | `std.posix.mlock*`                   | `std.process.lockMemory*`                                |
 | `std.posix.getCwd*`                  | `std.process.currentPath*`                               |
 | `std.ArrayHashMap`                   | `array_hash_map.Auto` / `.String` / `.Custom`            |
+| `std.heap.WasmAllocator`             | `std.heap.wasm_allocator` (singleton, single-threaded)   |
+| `std.heap.BrkAllocator`              | `std.heap.brk_allocator` (Linux+WASM, single-threaded)   |
 | `std.SegmentedList`                  | (removed)                                                |
 | `std.meta.declList`                  | (removed)                                                |
 | `std.fs.getAppDataDir`               | (removed)                                                |
@@ -726,12 +922,11 @@ pub fn parseRecord(allocator: std.Allocator, input: []const u8) !FoldedRecord {
 
 ### Migration Steps
 
-1. **Replace `@Type` calls** with specific builtin functions (`@Int`, `@Struct`, `@Union`, `@Enum`,
+1. **Replace `@Type` calls** with specific builtins (`@Int`, `@Struct`, `@Union`, `@Enum`,
    `@Pointer`, `@Fn`, `@Tuple`, `@EnumLiteral`)
 2. **Replace `@cImport`** with `addTranslateC` in `build.zig`
 3. **Add `fingerprint` and fix `name`** in `build.zig.zon` (enum literal, not string)
-4. **Thread `std.Io` through your app** — any function doing I/O, sleep, random, or time needs an
-   `io` parameter
+4. **Thread `std.Io` through app** — any function doing I/O, sleep, random, or time needs `io` param
 5. **Update `std.net` usages** to `std.Io.net` or raw syscalls
 6. **Update `ArrayList` calls** — pass allocator explicitly, use `initCapacity`
 7. **Fix error set names** — `CrossDevice`, `FileBusy`, `EnvironmentVariableMissing`, `DirNotEmpty`
@@ -746,4 +941,4 @@ pub fn parseRecord(allocator: std.Allocator, input: []const u8) !FoldedRecord {
 - Use `zig build -Doptimize=ReleaseSafe` for production with safety
 - Use `zig fmt` for formatting
 - Use `zig build-exe -freference-trace` for detailed error traces
-- Use `zig std` to browse standard library documentation locally
+- Use `zig std` to browse standard library docs locally
